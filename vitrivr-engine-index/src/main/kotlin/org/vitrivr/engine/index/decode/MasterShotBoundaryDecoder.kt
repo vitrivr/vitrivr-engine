@@ -59,7 +59,8 @@ class MasterShotBoundaryDecoder : OperatorFactory {
                     require(source is FileSource) { "MasterShotBoundaryDecoder requires a local video file." }
                     val shots = provider.decode(source.path.fileName.toString().substringBeforeLast('.'))
                     require(shots.isNotEmpty()) { "No master-shot boundaries for ${source.name}." }
-                    require(shots.all { it.start >= 0 && it.end >= it.start && !it.startAbs.isNegative && it.endAbs >= it.startAbs } &&
+                    // Frame indices address decoded images. Source timestamps can precede zero.
+                    require(shots.all { it.start >= 0 && it.end >= it.start && it.endAbs >= it.startAbs } &&
                         shots.zipWithNext().all { (a, b) -> a.end < b.start && a.endAbs < b.startAbs }) {
                         "Master-shot boundaries must be ordered and non-overlapping for ${source.name}."
                     }

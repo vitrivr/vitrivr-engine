@@ -28,9 +28,13 @@ class MasterShotBoundaryDecoderTest {
     @Test
     fun keepsSingleFrameShotsAndOriginalBoundaries() = runBlocking {
         Files.writeString(boundaryFiles.resolve("color_test.tsv"), "startframe\tstarttime\tendframe\tendtime\n" +
-            "0\t0\t0\t0\n25\t1\t25\t1\n50\t2\t50\t2\n")
+            "0\t-0.067\t0\t0\n25\t1\t25\t1\n50\t2\t50\t2\n")
         val shots = decode(Path.of("src/test/resources/videos"), boundaryFiles)
-        assertEquals(listOf(0L, 1_000_000_000L, 2_000_000_000L).map { TimeRangeAttribute(it, it) }, shots.map(::range))
+        assertEquals(listOf(
+            TimeRangeAttribute(-67_000_000L, 0L),
+            TimeRangeAttribute(1_000_000_000L, 1_000_000_000L),
+            TimeRangeAttribute(2_000_000_000L, 2_000_000_000L)
+        ), shots.map(::range))
         for ((shot, color) in shots.zip(listOf(Color.RED, Color.GREEN, Color.BLUE))) {
             val image = shot.content.filterIsInstance<ImageContent>().single().content
             val pixel = Color(image.getRGB(image.width / 2, image.height / 2))
