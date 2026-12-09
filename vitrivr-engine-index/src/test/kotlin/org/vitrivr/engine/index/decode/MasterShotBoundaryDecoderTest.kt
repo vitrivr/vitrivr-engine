@@ -5,6 +5,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.io.TempDir
 import org.vitrivr.engine.core.config.ContextFactory
@@ -28,13 +29,53 @@ class MasterShotBoundaryDecoderTest {
     @Test
     fun keepsSingleFrameShotsAndOriginalBoundaries() = runBlocking {
         Files.writeString(boundaryFiles.resolve("color_test.tsv"), "startframe\tstarttime\tendframe\tendtime\n" +
-            "0\t-0.067\t0\t0\n25\t1\t25\t1\n50\t2\t50\t2\n")
+            "0\t-0.067\t0\t0\n25\t0.5\t25\t0.5\n50\t2\t50\t2\n")
         val shots = decode(Path.of("src/test/resources/videos"), boundaryFiles)
         assertEquals(listOf(
             TimeRangeAttribute(-67_000_000L, 0L),
-            TimeRangeAttribute(1_000_000_000L, 1_000_000_000L),
+            TimeRangeAttribute(500_000_000L, 500_000_000L),
             TimeRangeAttribute(2_000_000_000L, 2_000_000_000L)
         ), shots.map(::range))
+        assertRepresentativeColors(shots)
+    }
+
+    @Test
+    fun selectsAllFramesByTimestampWhenBoundariesExceedFrameCount() = runBlocking {
+        Files.writeString(boundaryFiles.resolve("color_test.tsv"), "startframe\tstarttime\tendframe\tendtime\n" +
+            "30\t0.05\t40\t1.2\n41\t1.17\t60\t1.36\n61\t2.17\t190\t2.4\n")
+        val shots = decode(Path.of("src/test/resources/videos"), boundaryFiles)
+        assertEquals(listOf(
+            TimeRangeAttribute(50_000_000L, 1_200_000_000L),
+            TimeRangeAttribute(1_170_000_000L, 1_360_000_000L),
+            TimeRangeAttribute(2_170_000_000L, 2_400_000_000L)
+        ), shots.map(::range))
+        assertRepresentativeColors(shots)
+    }
+
+    @Test
+    fun preservesOverlappingTimestampsWithDisjointFrameRanges() = runBlocking {
+        Files.writeString(boundaryFiles.resolve("color_test.tsv"), "startframe\tstarttime\tendframe\tendtime\n" +
+            "0\t0\t20\t1.04\n24\t1\t47\t1.95\n48\t2\t70\t2.9\n")
+        val shots = decode(Path.of("src/test/resources/videos"), boundaryFiles)
+        assertEquals(listOf(
+            TimeRangeAttribute(0L, 1_040_000_000L),
+            TimeRangeAttribute(1_000_000_000L, 1_950_000_000L),
+            TimeRangeAttribute(2_000_000_000L, 2_900_000_000L)
+        ), shots.map(::range))
+        assertRepresentativeColors(shots)
+    }
+
+    @Test
+    fun rejectsOutOfOrderShotStartTimes() {
+        Files.writeString(boundaryFiles.resolve("color_test.tsv"), "startframe\tstarttime\tendframe\tendtime\n" +
+            "0\t0.9\t20\t1.2\n24\t0.5\t47\t1.95\n")
+        val error = assertThrows<IllegalArgumentException> {
+            runBlocking { decode(Path.of("src/test/resources/videos"), boundaryFiles) }
+        }
+        assertTrue(error.message.orEmpty().contains("ordered start times and disjoint frame ranges in color_test.mp4"))
+    }
+
+    private fun assertRepresentativeColors(shots: List<Retrievable>) {
         for ((shot, color) in shots.zip(listOf(Color.RED, Color.GREEN, Color.BLUE))) {
             val image = shot.content.filterIsInstance<ImageContent>().single().content
             val pixel = Color(image.getRGB(image.width / 2, image.height / 2))

@@ -1,5 +1,6 @@
 package org.vitrivr.engine.index.decode
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flow
@@ -20,8 +21,9 @@ import org.vitrivr.engine.core.operators.OperatorFactory
 import org.vitrivr.engine.core.operators.ingest.Decoder
 import org.vitrivr.engine.core.source.MediaType
 import org.vitrivr.engine.core.source.file.FileSource
-import org.vitrivr.engine.index.util.boundary.ShotBoundaryProviderFactory
 import org.vitrivr.engine.core.util.extension.loadServiceForName
+import org.vitrivr.engine.index.util.boundary.MediaSegmentDescriptor
+import org.vitrivr.engine.index.util.boundary.ShotBoundaryProviderFactory
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
@@ -31,8 +33,13 @@ import java.util.UUID
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
-/** Decodes one representative frame and one audio segment per inclusive master-shot boundary. */
+/**
+ * Decodes one representative frame and one audio segment per inclusive master-shot boundary.
+ * Uses presentation timestamps when the supplied frame indices extend past the video stream.
+ */
 class MasterShotBoundaryDecoder : OperatorFactory {
+    private val logger = KotlinLogging.logger {}
+
     override fun newOperator(
         name: String, inputs: Map<String, Operator<out Retrievable>>, context: Context
     ): Decoder {
@@ -57,17 +64,35 @@ class MasterShotBoundaryDecoder : OperatorFactory {
                         return@collect
                     }
                     require(source is FileSource) { "MasterShotBoundaryDecoder requires a local video file." }
-                    val shots = provider.decode(source.path.fileName.toString().substringBeforeLast('.'))
+                    val fileName = source.path.fileName.toString()
+                    val shots = provider.decode(fileName.substringBeforeLast('.'))
                     require(shots.isNotEmpty()) { "No master-shot boundaries for ${source.name}." }
-                    // Frame indices address decoded images. Source timestamps can precede zero.
                     require(shots.all { it.start >= 0 && it.end >= it.start && it.endAbs >= it.startAbs } &&
-                        shots.zipWithNext().all { (a, b) -> a.end < b.start && a.endAbs < b.startAbs }) {
-                        "Master-shot boundaries must be ordered and non-overlapping for ${source.name}."
+                        shots.zipWithNext().all { (a, b) -> a.end < b.start && a.startAbs <= b.startAbs }) {
+                        "Master shots must have ordered start times and disjoint frame ranges in ${source.name}."
                     }
                     FFmpegFrameGrabber(source.path.toFile()).use { video ->
                         video.start()
                         val fps = video.videoFrameRate
                         require(fps.isFinite() && fps > 0) { "Invalid video frame rate for ${source.name}." }
+                        val frameDurationNs = (1_000_000_000.0 / fps).toLong()
+                        val lastBoundaryFrame = shots.last().end
+                        val frameCount = video.formatContext.streams(video.videoStream).nb_frames()
+                        val hasLastBoundaryFrame = if (frameCount > 0) {
+                            lastBoundaryFrame < frameCount
+                        } else {
+                            hasFrameAt(source, lastBoundaryFrame)
+                        }
+                        // Resolve the mode before emitting any data for this video.
+                        val targets = if (hasLastBoundaryFrame) {
+                            shots.map { it.start + (it.end - it.start) / 2 }
+                        } else {
+                            logger.warn {
+                                "Shot boundary frame $lastBoundaryFrame exceeds the frame range of ${source.name}. " +
+                                    "Selecting representative frames by timestamp."
+                            }
+                            selectFramesByTimestamp(source, shots)
+                        }
                         emit(sourceItem)
                         FFmpegFrameGrabber(source.path.toFile()).use { audio ->
                             val hasAudio = decodeShotAudio && video.audioChannels > 0
@@ -81,17 +106,11 @@ class MasterShotBoundaryDecoder : OperatorFactory {
                                 var frameIndex = -1
                                 val audioCursor = if (hasAudio) ShotAudioCursor(audio) else null
                                 for ((index, shot) in shots.withIndex()) {
-                                    val target = shot.start + (shot.end - shot.start) / 2
+                                    val target = targets[index]
                                     while (frameIndex < target - 1) {
-                                        // Decode intervening frames for codec references without converting their pixels.
-                                        val skipped = video.grabFrame(
-                                            /* doAudio = */ false,
-                                            /* doVideo = */ true,
-                                            /* doProcessing = */ false,
-                                            /* keyFrames = */ false,
-                                            /* doData = */ false
-                                        )
-                                        checkNotNull(skipped) { "Missing frame $target in ${source.name}." }
+                                        checkNotNull(video.grabUnprocessedImage()) {
+                                            "Missing frame $target in ${source.name}."
+                                        }
                                         frameIndex++
                                     }
                                     val frame = checkNotNull(video.grabImage()) { "Missing frame $target in ${source.name}." }
@@ -100,12 +119,14 @@ class MasterShotBoundaryDecoder : OperatorFactory {
                                     val content = mutableListOf<ContentElement<*>>(context.contentFactory.newImageContent(image))
                                     val start = shot.startAbs.toNanos()
                                     val end = shot.endAbs.toNanos()
-                                    val audioEnd = end + (1_000_000_000.0 / fps).toLong()
-                                    audioCursor?.read(start, audioEnd)?.let { samples ->
-                                        content.add(context.contentFactory.newAudioContent(1, AUDIO_SAMPLE_RATE, samples))
-                                    }
+                                    val audioEnd = end + frameDurationNs
                                     val nextStart = shots.getOrNull(index + 1)?.startAbs?.toNanos()
                                     val audioEndExclusive = if (nextStart == null) audioEnd else minOf(audioEnd, nextStart)
+                                    // Preserve the shot's time range while keeping shared audio with the later shot.
+                                    val audioReadEnd = if (nextStart != null && end >= nextStart) nextStart else audioEnd
+                                    audioCursor?.read(start, audioReadEnd)?.let { samples ->
+                                        content.add(context.contentFactory.newAudioContent(1, AUDIO_SAMPLE_RATE, samples))
+                                    }
                                     val id = UUID.randomUUID()
                                     emit(Ingested(
                                         id, "SEGMENT", content,
@@ -124,6 +145,59 @@ class MasterShotBoundaryDecoder : OperatorFactory {
             }.flowOn(Dispatchers.IO)
         }
     }
+
+    /** Checks the required frame directly when the container has no video frame count. */
+    private fun hasFrameAt(source: FileSource, target: Int): Boolean =
+        FFmpegFrameGrabber(source.path.toFile()).use { video ->
+            video.start()
+            for (index in 0..target) {
+                if (video.grabUnprocessedImage() == null) return false
+            }
+            true
+        }
+
+    /** Maps source timestamps to decoded frame indices before the normal extraction pass. */
+    private fun selectFramesByTimestamp(source: FileSource, shots: List<MediaSegmentDescriptor>): List<Int> =
+        FFmpegFrameGrabber(source.path.toFile()).use { video ->
+            video.start()
+            var frame = video.grabUnprocessedImage()
+            var frameIndex = 0
+            var lastTarget = -1
+            shots.map { shot ->
+                // JavaCV reports presentation timestamps at microsecond precision.
+                val start = Math.round(shot.startAbs.toNanos() / 1000.0)
+                val end = Math.round(shot.endAbs.toNanos() / 1000.0)
+                val midpoint = start + (end - start) / 2
+                var earlierIndex = -1
+                var earlierTimestamp = 0L
+                while (true) {
+                    val timestamp = frame?.timestamp ?: break
+                    if (frameIndex > lastTarget && timestamp >= midpoint) break
+                    if (frameIndex > lastTarget && timestamp >= start) {
+                        earlierIndex = frameIndex
+                        earlierTimestamp = timestamp
+                    }
+                    frame = video.grabUnprocessedImage()
+                    frameIndex++
+                }
+                val laterTimestamp = frame?.timestamp
+                lastTarget = if (laterTimestamp != null && laterTimestamp <= end &&
+                    (earlierIndex < 0 || laterTimestamp - midpoint < midpoint - earlierTimestamp)
+                ) {
+                    frameIndex
+                } else {
+                    check(earlierIndex >= 0) {
+                        "No next video frame in shot ${shot.startAbs}–${shot.endAbs} of ${source.name}."
+                    }
+                    earlierIndex
+                }
+                lastTarget
+            }
+        }
+
+    /** Advances the video decoder without converting the frame's pixel format. */
+    private fun FFmpegFrameGrabber.grabUnprocessedImage() =
+        grabFrame(false, true, false, false, false)
 
     private fun resizedCopy(image: BufferedImage, maxSide: Int): BufferedImage {
         val scale = (maxSide.toDouble() / maxOf(image.width, image.height)).coerceAtMost(1.0)

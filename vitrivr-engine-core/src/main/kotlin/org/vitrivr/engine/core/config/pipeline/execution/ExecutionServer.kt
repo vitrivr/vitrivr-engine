@@ -1,5 +1,6 @@
 package org.vitrivr.engine.core.config.pipeline.execution
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.flow.collect
@@ -21,6 +22,8 @@ import java.util.concurrent.Executors
  * @version 1.0.0
  */
 class ExecutionServer {
+
+    private val logger = KotlinLogging.logger {}
 
     /** The [ExecutorService] used to execution [] */
     private val executor: ExecutorService = Executors.newCachedThreadPool()
@@ -103,6 +106,7 @@ class ExecutionServer {
                 sink.toFlow(scope).collect()
                 this@ExecutionServer.jobHistory.add(Triple(jobId, ExecutionStatus.COMPLETED, System.currentTimeMillis()))
             } catch (e: Throwable) {
+                logger.error(e) { "Extraction job $jobId failed." }
                 this@ExecutionServer.jobHistory.add(Triple(jobId, ExecutionStatus.FAILED, System.currentTimeMillis()))
             } finally {
                 this@ExecutionServer.jobs.remove(jobId)
