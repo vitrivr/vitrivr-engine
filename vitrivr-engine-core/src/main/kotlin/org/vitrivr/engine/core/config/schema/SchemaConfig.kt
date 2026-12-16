@@ -49,7 +49,10 @@ data class SchemaConfig(
     val extractionPipelines: Map<String, PipelineConfig> = emptyMap(),
 
     /** Query-time VLMs keyed by the aliases accepted by the reranking endpoint. */
-    val rerankingModels: Map<String, RerankingModelConfig> = emptyMap()
+    val rerankingModels: Map<String, RerankingModelConfig> = emptyMap(),
+
+    /** Query-time VLMs keyed by the aliases accepted by the video question answering endpoint. */
+    val questionAnsweringModels: Map<String, QuestionAnsweringModelConfig> = emptyMap()
 ) {
 
     companion object {

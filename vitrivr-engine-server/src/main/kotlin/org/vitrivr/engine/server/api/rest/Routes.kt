@@ -48,6 +48,9 @@ fun configureApiRoutes(
                         .mapValues { FrameReranker(it.value) }
                     post("query") { ctx -> executeQuery(ctx, schema, executor) }
                     post("query/rerank") { ctx -> executeRerankedQuery(ctx, schema, executor, rerankers) }
+                    val videoQuestionAnswerers = schemas[schema.name]?.questionAnsweringModels.orEmpty()
+                        .mapValues { VideoQuestionAnswerer(it.value) }
+                    post("video/qa") { ctx -> executeVideoQuestionAnswering(ctx, videoQuestionAnswerers) }
                     configureFederationRoutes(schema)
                 }
 

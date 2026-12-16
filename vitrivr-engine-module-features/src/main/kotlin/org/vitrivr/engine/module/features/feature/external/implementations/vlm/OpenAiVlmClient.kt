@@ -60,6 +60,42 @@ class OpenAiVlmClient(
 
     fun describeVideo(clip: ByteArray): VlmDescription = describeMedia(clip, MimeType.MP4, "video_url")
 
+    /** Answers a question using textual context and optional media in the supplied order. */
+    fun answerQuestion(context: JsonObject, media: List<Pair<ByteArray, MimeType>>): String {
+        val mediaParts = media.map { (bytes, format) ->
+            val type = when (format) {
+                MimeType.MP4 -> "video_url"
+                MimeType.PNG, MimeType.JPG, MimeType.JPEG -> "image_url"
+                else -> throw IllegalArgumentException("VLM question answering accepts MP4, PNG, and JPEG.")
+            }
+            mediaPart(bytes, format, type)
+        }
+        fun requestAnswer(instruction: String): JsonObject? {
+            val text = "$instruction\nQuestion and evidence metadata (JSON): $context"
+            val response = complete(listOf(textPart(text)) + mediaParts)
+            return (response["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
+        }
+
+        val firstChoice = requestAnswer(prompt)
+        val choice = if (firstChoice?.string("finish_reason") == "length") {
+            requestAnswer(
+                "$prompt\nFor this response, summarize the answer in at most two short sentences. " +
+                    "Cite at most three pieces of evidence in total and complete the JSON object."
+            )
+        } else {
+            firstChoice
+        }
+        val finishReason = choice?.string("finish_reason")
+        if (finishReason == "length") {
+            throw VlmRequestException("VLM answer exceeded the $maxOutputTokens-token output limit after a concise retry.")
+        }
+        if (finishReason != null && finishReason != "stop") {
+            throw VlmRequestException("VLM did not complete the answer (finish reason: $finishReason).")
+        }
+        return (choice?.get("message") as? JsonObject)?.string("content")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: throw VlmRequestException("VLM returned no answer text.")
+    }
+
     private fun describeMedia(bytes: ByteArray, format: MimeType, partType: String): VlmDescription {
         val response = complete(mediaParts(bytes, format, partType, prompt))
         val choice = (response["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
