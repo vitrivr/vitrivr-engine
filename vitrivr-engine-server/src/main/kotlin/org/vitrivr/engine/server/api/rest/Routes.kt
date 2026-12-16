@@ -6,6 +6,7 @@ import org.vitrivr.engine.core.config.schema.SchemaConfig
 import org.vitrivr.engine.core.model.metamodel.Schema
 import org.vitrivr.engine.core.model.metamodel.SchemaManager
 import org.vitrivr.engine.server.api.rest.handlers.*
+import org.vitrivr.engine.query.parsing.QueryParser
 import org.vitrivr.engine.server.config.ApiConfig
 
 
@@ -46,10 +47,14 @@ fun configureApiRoutes(
                 if (config.retrieval) {
                     val rerankers = schemas[schema.name]?.rerankingModels.orEmpty()
                         .mapValues { FrameReranker(it.value) }
-                    post("query") { ctx -> executeQuery(ctx, schema, executor) }
-                    post("query/rerank") { ctx -> executeRerankedQuery(ctx, schema, executor, rerankers) }
                     val videoQuestionAnswerers = schemas[schema.name]?.questionAnsweringModels.orEmpty()
                         .mapValues { VideoQuestionAnswerer(it.value) }
+                    val parser = QueryParser(schema, mapOf(
+                        "CaptionQuestion" to CaptionQuestionFactory(rerankers, videoQuestionAnswerers),
+                        "QuestionCandidates" to QuestionCandidatesFactory(rerankers)
+                    ))
+                    post("query") { ctx -> executeQuery(ctx, schema, executor, parser) }
+                    post("query/rerank") { ctx -> executeRerankedQuery(ctx, schema, executor, rerankers, parser) }
                     post("video/qa") { ctx -> executeVideoQuestionAnswering(ctx, videoQuestionAnswerers) }
                     configureFederationRoutes(schema)
                 }

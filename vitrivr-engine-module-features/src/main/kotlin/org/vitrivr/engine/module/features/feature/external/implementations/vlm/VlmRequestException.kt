@@ -7,4 +7,4 @@ import java.io.IOException
  *
  * @author Rahel Arnold
  */
-class VlmRequestException(message: String, cause: Throwable? = null) : IOException(message, cause)
+open class VlmRequestException(message: String, cause: Throwable? = null) : IOException(message, cause)

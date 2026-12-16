@@ -1,10 +1,13 @@
 package org.vitrivr.engine.server.api.rest.handlers
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import io.javalin.http.Context
 import io.javalin.openapi.*
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -72,6 +75,7 @@ private data class ModelAnswer(
 )
 
 internal class VideoQuestionAnswerer(config: QuestionAnsweringModelConfig) {
+    private val captionDispatcher = Dispatchers.IO.limitedParallelism(config.maxConcurrentRequests)
     private val client = OpenAiVlmClient(
         baseUrl = config.baseUrl,
         model = config.model,
@@ -91,6 +95,14 @@ internal class VideoQuestionAnswerer(config: QuestionAnsweringModelConfig) {
         maxConcurrentRequests = config.maxConcurrentRequests,
         disableThinking = config.disableThinking
     )
+
+    internal suspend fun answerTimeline(question: String, captions: List<IndexedVideoCaption>, scene: IndexedVideoCaption?): CitedCaptionAnswer? =
+        answerFullTimeline(captions) { window, selecting ->
+            val response = runInterruptible(captionDispatcher) {
+                client.readTimeline(question, scene?.timestampedText(), window.map { it.timestampedText() }, selecting)
+            }
+            CitedCaptionAnswer(response.answer, response.indices.map(window::get))
+        }
 
     fun answer(request: VideoQuestionRequest): VideoQuestionAnswer {
         require(request.question.isNotBlank() && request.question.length <= 4_000) {
@@ -152,13 +164,7 @@ internal class VideoQuestionAnswerer(config: QuestionAnsweringModelConfig) {
                 })
             }
         }
-        val content = client.answerQuestion(context, media + listOfNotNull(videoMedia))
-        val response = try {
-            modelJson.decodeFromString<ModelAnswer>(content.removeSurrounding("```json", "```").trim())
-        } catch (e: SerializationException) {
-            throw VlmRequestException("VLM returned invalid answer JSON.", e)
-        }
-        if (response.answer.isBlank()) throw VlmRequestException("VLM returned an empty answer.")
+        val response = modelAnswer(context, media + listOfNotNull(videoMedia))
 
         val evidence = response.evidenceIds.mapNotNull(evidenceById::get).distinct().toMutableList()
         if (video != null) {
@@ -169,6 +175,18 @@ internal class VideoQuestionAnswerer(config: QuestionAnsweringModelConfig) {
             evidence += timestamps.map { VideoEvidence(VideoEvidenceSource.VIDEO, video.startSeconds + it) }
         }
         return VideoQuestionAnswer(response.answer.trim(), evidence)
+    }
+
+    private fun modelAnswer(context: JsonObject, media: List<Pair<ByteArray, MimeType>>): ModelAnswer {
+        val content = client.answerQuestion(context, media)
+        val response = try {
+            modelJson.decodeFromString<ModelAnswer>(content.removeSurrounding("```json", "```").trim())
+        } catch (e: SerializationException) {
+            throw VlmRequestException("VLM returned invalid answer JSON.", e)
+        }
+        if (response.answer.isBlank()) throw VlmRequestException("VLM returned an empty answer.")
+
+        return response
     }
 
     private fun Double.isVideoTimestamp(): Boolean = isFinite() && this >= 0

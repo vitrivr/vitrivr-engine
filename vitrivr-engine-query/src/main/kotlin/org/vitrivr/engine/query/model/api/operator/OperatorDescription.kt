@@ -15,7 +15,7 @@ class OperatorDescription(
 ) {
 
     init {
-        require(filter == null || field != null || factory?.substringAfterLast('.') == "FilteredRetrieval") { "Early filters must be attached to retrieval operations." }
+        require(filter == null || field != null || factory?.substringAfterLast('.') in setOf("FilteredRetrieval", "QuestionCandidates")) { "Early filters must be attached to retrieval operations." }
         filter?.validate()
         if (this.field == null && this.factory == null) {
             throw IllegalArgumentException("field or factory required")

@@ -7,6 +7,7 @@ import io.javalin.http.bodyAsClass
 import io.javalin.openapi.*
 import org.vitrivr.engine.core.config.pipeline.execution.ExecutionServer
 import org.vitrivr.engine.core.model.metamodel.Schema
+import org.vitrivr.engine.module.features.feature.external.implementations.vlm.VlmRequestException
 import org.vitrivr.engine.query.model.api.InformationNeedDescription
 import org.vitrivr.engine.query.model.api.result.QueryResult
 import org.vitrivr.engine.query.parsing.QueryParser
@@ -32,7 +33,7 @@ private val logger: KLogger = KotlinLogging.logger {}
         OpenApiResponse("501", [OpenApiContent(ErrorStatus::class)])
     ]
 )
-fun executeQuery(ctx: Context, schema: Schema, executor: ExecutionServer) {
+fun executeQuery(ctx: Context, schema: Schema, executor: ExecutionServer, parser: QueryParser = QueryParser(schema)) {
     val duration = measureTime {
         /* Extract information need. */
         val informationNeed = try {
@@ -42,11 +43,14 @@ fun executeQuery(ctx: Context, schema: Schema, executor: ExecutionServer) {
         }
 
         try {
-            val operator = QueryParser(schema).parse(informationNeed)
+            val operator = parser.parse(informationNeed)
             val results = executor.query(operator)
             ctx.json(QueryResult(results))
         } catch (e: IllegalArgumentException) {
             throw ErrorStatusException(400, e.message ?: "Invalid query.")
+        } catch (e: VlmRequestException) {
+            logger.warn { "VLM query failed for schema ${schema.name}: ${e.message}" }
+            throw ErrorStatusException(502, e.message ?: "VLM question scoring failed.")
         } catch (e: UnsupportedOperationException) {
             throw ErrorStatusException(501, e.message ?: "Query operation is not supported by this backend.")
         }

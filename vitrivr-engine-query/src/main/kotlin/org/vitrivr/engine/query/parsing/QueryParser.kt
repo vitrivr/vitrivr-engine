@@ -18,7 +18,10 @@ import org.vitrivr.engine.query.model.api.InformationNeedDescription
  * @author Rahel Arnold
  * @version 1.0.0
  */
-class QueryParser(val schema: Schema) {
+class QueryParser(
+    val schema: Schema,
+    private val additionalFactories: Map<String, OperatorFactory> = emptyMap()
+) {
 
     /**
      * Parses an [InformationNeedDescription] and returns an [Operator] that represents the query.
@@ -92,7 +95,7 @@ class QueryParser(val schema: Schema) {
 
             //TODO find good way to handle retriever not bound to a field
 
-            val factory = loadServiceForName<OperatorFactory>(operationDescription.factory + "Factory")
+            val factory = additionalFactories[operationDescription.factory] ?: loadServiceForName<OperatorFactory>(operationDescription.factory + "Factory")
                 ?: throw IllegalArgumentException("No factory found for '${operationDescription.factory}'")
 
             val inputs = operationDescription.inputs.map { (k, v) ->
