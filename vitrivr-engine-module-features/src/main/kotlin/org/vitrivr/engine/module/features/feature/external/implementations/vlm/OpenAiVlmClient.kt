@@ -6,6 +6,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import org.vitrivr.engine.core.model.content.element.ImageContent
 import org.vitrivr.engine.core.source.file.MimeType
@@ -59,18 +61,7 @@ class OpenAiVlmClient(
     fun describeVideo(clip: ByteArray): VlmDescription = describeMedia(clip, MimeType.MP4, "video_url")
 
     private fun describeMedia(bytes: ByteArray, format: MimeType, partType: String): VlmDescription {
-        require(bytes.isNotEmpty()) { "VLM media is empty." }
-        val url = "data:${format.mimeType};base64,${Base64.getEncoder().encodeToString(bytes)}"
-        val response = complete(listOf(
-            buildJsonObject {
-                put("type", "text")
-                put("text", prompt)
-            },
-            buildJsonObject {
-                put("type", partType)
-                put(partType, buildJsonObject { put("url", url) })
-            }
-        ))
+        val response = complete(mediaParts(bytes, format, partType, prompt))
         val choice = (response["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
         val message = choice?.get("message") as? JsonObject
         val text = message?.string("content")?.trim()?.takeIf { it.isNotEmpty() }
@@ -92,7 +83,113 @@ class OpenAiVlmClient(
         })
     }
 
-    private fun complete(parts: List<JsonObject>): JsonObject {
+    /** Evaluates the relevance of one image to the original text query. */
+    fun scoreImage(image: ByteArray, format: MimeType, query: String): Double {
+        require(format in setOf(MimeType.PNG, MimeType.JPEG, MimeType.JPG)) { "VLM images must be JPEG or PNG." }
+        require(query.isNotBlank())
+        val instruction = "$prompt\nSearch query (JSON string): ${JsonPrimitive(query)}"
+        return relevanceScore(mediaParts(image, format, "image_url", instruction))
+    }
+
+    /** Scores each caption independently and returns the scores in the same order. */
+    fun scoreCaptions(captions: List<String>, query: String, maxMatches: Int? = null): List<Double> {
+        require(captions.isNotEmpty() && captions.all { it.isNotBlank() } && query.isNotBlank())
+        require(maxMatches == null || maxMatches > 0)
+        val matchLimit = maxMatches?.coerceAtMost(captions.size)
+        val numberedCaptions = buildJsonObject {
+            captions.forEachIndexed { index, caption -> put((index + 1).toString(), caption) }
+        }
+        val outputInstruction = if (matchLimit == null) {
+            "Return a compact JSON object mapping only IDs with supporting evidence to integer scores from 1 to 100."
+        } else {
+            "Consider every caption. Select only the strongest matches, at most $matchLimit distinct IDs, " +
+                "even when more captions are relevant. Omit weak matches. " +
+                "Return a compact JSON object mapping selected IDs to integer scores from 1 to 100."
+        }
+        val instruction = """
+            $prompt
+            $outputInstruction
+            Omit IDs whose captions provide no support. Only use IDs from the supplied captions.
+            Search query (JSON string): ${JsonPrimitive(query)}
+            Captions by shot ID (JSON object): $numberedCaptions
+        """.trimIndent()
+        val scoreSchema = buildJsonObject {
+            put("type", "integer")
+            put("minimum", 1)
+            put("maximum", 100)
+        }
+        val schema = buildJsonObject {
+            put("type", "object")
+            put("properties", JsonObject(numberedCaptions.keys.associateWith { scoreSchema }))
+            put("additionalProperties", false)
+            matchLimit?.let { put("maxProperties", it) }
+        }
+        val scores = relevanceScoreJson(listOf(textPart(instruction)), schema) as? JsonObject
+            ?: throw VlmRequestException("VLM must return a JSON object of caption relevance scores.")
+        if (!numberedCaptions.keys.containsAll(scores.keys)) {
+            throw VlmRequestException("VLM returned a score for an unknown caption ID.")
+        }
+        if (matchLimit != null && scores.size > matchLimit) {
+            throw VlmRequestException("VLM returned more than $matchLimit caption matches.")
+        }
+        val normalizedScores = scores.mapValues { (_, value) ->
+            val score = (value as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+            if (score == null || score !in 1..100) {
+                throw VlmRequestException("VLM must return integer caption relevance scores between 1 and 100.")
+            }
+            score / 100.0
+        }
+        return numberedCaptions.keys.map { normalizedScores[it] ?: 0.0 }
+    }
+
+    private fun relevanceScore(parts: List<JsonObject>): Double {
+        val score = relevanceScoreJson(parts)
+        val number = when (score) {
+            is JsonObject -> score.takeIf { it.size == 1 }?.get("score") as? JsonPrimitive
+            is JsonPrimitive -> score
+            else -> null
+        }
+        return relevanceNumber(number)
+            ?: throw VlmRequestException("VLM must return a score between 0 and 1 as a JSON number or a JSON object with a numeric score field.")
+    }
+
+    private fun relevanceNumber(number: JsonPrimitive?): Double? =
+        number?.takeUnless { it.isString }?.doubleOrNull?.takeIf { it in 0.0..1.0 }
+
+    private fun relevanceScoreJson(parts: List<JsonObject>, schema: JsonObject? = null) =
+        complete(parts, schema).let { response ->
+            val choice = (response["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
+            val finishReason = choice?.string("finish_reason")
+            if (finishReason != null && finishReason != "stop") {
+                throw VlmRequestException("VLM did not complete the relevance score (finish reason: $finishReason).")
+            }
+            val content = (choice?.get("message") as? JsonObject)?.string("content")?.trim()
+                ?: throw VlmRequestException("VLM returned no relevance score.")
+            try {
+                Json.parseToJsonElement(content)
+            } catch (e: IllegalArgumentException) {
+                throw VlmRequestException("VLM returned an invalid relevance score.", e)
+            }
+        }
+
+    private fun mediaParts(bytes: ByteArray, format: MimeType, partType: String, instruction: String): List<JsonObject> =
+        listOf(textPart(instruction), mediaPart(bytes, format, partType))
+
+    private fun textPart(instruction: String): JsonObject = buildJsonObject {
+        put("type", "text")
+        put("text", instruction)
+    }
+
+    private fun mediaPart(bytes: ByteArray, format: MimeType, partType: String): JsonObject {
+        require(bytes.isNotEmpty()) { "VLM media is empty." }
+        val url = "data:${format.mimeType};base64,${Base64.getEncoder().encodeToString(bytes)}"
+        return buildJsonObject {
+            put("type", partType)
+            put(partType, buildJsonObject { put("url", url) })
+        }
+    }
+
+    private fun complete(parts: List<JsonObject>, schema: JsonObject? = null): JsonObject {
         val body = buildJsonObject {
             put("model", model)
             put("temperature", 0)
@@ -101,6 +198,7 @@ class OpenAiVlmClient(
                 put("role", "user")
                 put("content", JsonArray(parts))
             })))
+            schema?.let { put("structured_outputs", buildJsonObject { put("json", it) }) }
             if (disableThinking) {
                 put("chat_template_kwargs", buildJsonObject { put("enable_thinking", false) })
             }

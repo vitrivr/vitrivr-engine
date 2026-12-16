@@ -2,6 +2,7 @@ package org.vitrivr.engine.server.api.rest
 
 import io.javalin.apibuilder.ApiBuilder.*
 import org.vitrivr.engine.core.config.pipeline.execution.ExecutionServer
+import org.vitrivr.engine.core.config.schema.SchemaConfig
 import org.vitrivr.engine.core.model.metamodel.Schema
 import org.vitrivr.engine.core.model.metamodel.SchemaManager
 import org.vitrivr.engine.server.api.rest.handlers.*
@@ -14,7 +15,10 @@ import org.vitrivr.engine.server.config.ApiConfig
  * @param config The [ApiConfig] used for persistence.
  * @param manager The [SchemaManager] used for persistence.
  */
-fun configureApiRoutes(config: ApiConfig, manager: SchemaManager, executor: ExecutionServer) {
+fun configureApiRoutes(
+    config: ApiConfig, manager: SchemaManager, executor: ExecutionServer,
+    schemas: Map<String, SchemaConfig> = emptyMap()
+) {
     path("api") {
         /* Add global routes (non-schema specific). */
         path("schema") {
@@ -40,7 +44,10 @@ fun configureApiRoutes(config: ApiConfig, manager: SchemaManager, executor: Exec
                 }
 
                 if (config.retrieval) {
+                    val rerankers = schemas[schema.name]?.rerankingModels.orEmpty()
+                        .mapValues { FrameReranker(it.value) }
                     post("query") { ctx -> executeQuery(ctx, schema, executor) }
+                    post("query/rerank") { ctx -> executeRerankedQuery(ctx, schema, executor, rerankers) }
                     configureFederationRoutes(schema)
                 }
 

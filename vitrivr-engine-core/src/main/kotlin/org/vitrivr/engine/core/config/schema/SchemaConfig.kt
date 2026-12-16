@@ -46,7 +46,10 @@ data class SchemaConfig(
     /**
      * List of [PipelineConfig]s that are part of this [SchemaConfig].
      */
-    val extractionPipelines: Map<String, PipelineConfig> = emptyMap()
+    val extractionPipelines: Map<String, PipelineConfig> = emptyMap(),
+
+    /** Query-time VLMs keyed by the aliases accepted by the reranking endpoint. */
+    val rerankingModels: Map<String, RerankingModelConfig> = emptyMap()
 ) {
 
     companion object {

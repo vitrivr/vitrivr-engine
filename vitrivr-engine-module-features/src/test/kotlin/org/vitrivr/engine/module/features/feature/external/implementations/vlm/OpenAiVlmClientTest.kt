@@ -2,6 +2,7 @@ package org.vitrivr.engine.module.features.feature.external.implementations.vlm
 
 import com.sun.net.httpserver.HttpServer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -42,6 +43,88 @@ class OpenAiVlmClientTest {
             val imageUrl = parts[1].jsonObject.getValue("image_url").jsonObject.getValue("url").jsonPrimitive.content
             assertTrue(imageUrl.startsWith("data:image/jpeg;base64,"))
             assertEquals(image.width, ImageIO.read(Base64.getDecoder().decode(imageUrl.substringAfter(',')).inputStream()).width)
+        }
+    }
+
+    @Test
+    fun scoresCandidateImageAgainstOriginalQuery() {
+        val body = AtomicReference<String>()
+        val response = """{"choices":[{"message":{"content":"0.75"},"finish_reason":"stop"}]}"""
+        withServer(response = response, request = { body.set(it) }) { url ->
+            val query = "a runner passing a baton"
+            assertEquals(0.75, client(url).scoreImage(image.toBytes(), MimeType.PNG, query))
+            val request = Json.parseToJsonElement(body.get()).jsonObject
+            val parts = request.getValue("messages").jsonArray.single().jsonObject.getValue("content").jsonArray
+            assertTrue(parts[0].jsonObject.getValue("text").jsonPrimitive.content.contains(query))
+            val imageUrl = parts[1].jsonObject.getValue("image_url").jsonObject.getValue("url").jsonPrimitive.content
+            assertTrue(imageUrl.startsWith("data:image/png;base64,"))
+        }
+    }
+
+    @Test
+    fun readsNumericScoreFromModelResponseObject() {
+        val response = """{"choices":[{"message":{"content":"{\"score\":0.75}"},"finish_reason":"stop"}]}"""
+        withServer(response = response) { url ->
+            assertEquals(0.75, client(url).scoreImage(image.toBytes(), MimeType.PNG, "a runner"))
+        }
+    }
+
+    @Test
+    fun associatesCaptionScoresByIdAndDefaultsOmittedIdsToZero() {
+        val body = AtomicReference<String>()
+        val content = JsonPrimitive("""{"3":20,"1":75}""")
+        val response = """{"choices":[{"message":{"content":$content},"finish_reason":"stop"}]}"""
+        withServer(response = response, request = { body.set(it) }) { url ->
+            val captions = listOf("A runner passing a baton.", "An empty room.", "A runner.")
+            assertEquals(listOf(0.75, 0.0, 0.2), client(url).scoreCaptions(captions, "a relay race"))
+            val request = Json.parseToJsonElement(body.get()).jsonObject
+            val parts = request.getValue("messages").jsonArray.single().jsonObject.getValue("content").jsonArray
+            val text = parts.single().jsonObject.getValue("text").jsonPrimitive.content
+            assertTrue(text.contains(""""1":"A runner passing a baton.""""))
+            val schema = request.getValue("structured_outputs").jsonObject.getValue("json").jsonObject
+            assertEquals(setOf("1", "2", "3"), schema.getValue("properties").jsonObject.keys)
+            assertEquals(JsonPrimitive(false), schema["additionalProperties"])
+        }
+    }
+
+    @Test
+    fun limitsFastCaptionScoringToTheStrongestMatches() {
+        val body = AtomicReference<String>()
+        val content = JsonPrimitive("""{"2":90}""")
+        val response = """{"choices":[{"message":{"content":$content},"finish_reason":"stop"}]}"""
+        withServer(response = response, request = { body.set(it) }) { url ->
+            assertEquals(listOf(0.0, 0.9), client(url).scoreCaptions(listOf("A room.", "A runner."), "a race", 1))
+            val request = Json.parseToJsonElement(body.get()).jsonObject
+            val schema = request.getValue("structured_outputs").jsonObject.getValue("json").jsonObject
+            assertEquals(JsonPrimitive(1), schema["maxProperties"])
+        }
+    }
+
+    @Test
+    fun rejectsInvalidCaptionBatchScores() {
+        val responses = listOf(
+            """{"3":100}""", """{"1":101}""", """{"1":0.5}""", """{"1":"20"}""", "[0.8]"
+        )
+        for (scores in responses) {
+            val response = """{"choices":[{"message":{"content":${JsonPrimitive(scores)}},"finish_reason":"stop"}]}"""
+            withServer(response = response) { url ->
+                assertThrows(VlmRequestException::class.java) {
+                    client(url).scoreCaptions(listOf("A runner.", "An empty room."), "a race")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun rejectsInvalidRelevanceScores() {
+        for (score in listOf("NaN", "-0.1", "1.1", "a strong match", """{"score":1.1}""", """{"score":"0.5"}""")) {
+            val content = JsonPrimitive(score)
+            val response = """{"choices":[{"message":{"content":$content},"finish_reason":"stop"}]}"""
+            withServer(response = response) { url ->
+                assertThrows(VlmRequestException::class.java) {
+                    client(url).scoreImage(image.toBytes(), MimeType.PNG, "a runner")
+                }
+            }
         }
     }
 

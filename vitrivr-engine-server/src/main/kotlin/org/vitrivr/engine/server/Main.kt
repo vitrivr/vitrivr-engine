@@ -79,7 +79,7 @@ fun main(args: Array<String>) {
         })
 
         c.router.apiBuilder {
-            configureApiRoutes(config.api, manager, executor)
+            configureApiRoutes(config.api, manager, executor, config.schemas)
         }
     }.exception(ErrorStatusException::class.java) { e, ctx ->
         ctx.status(e.statusCode).json(ErrorStatus(e.message))
